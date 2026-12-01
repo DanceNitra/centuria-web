@@ -1,0 +1,72 @@
+# Tell IndexNow what changed, so Bing does not wait for its own crawl schedule.
+#
+# This repository is served by Pages straight from main (legacy build, no deploy job), so there is
+# no build step to hook. This workflow deploys nothing: it only submits the published URLs after a
+# push has gone live. agora does the same thing inside its own deploy job; the shape is deliberately
+# identical so there is one pattern to read, not two.
+#
+# The key is published on purpose: IndexNow authenticates a submission by fetching
+# https://centuria.sk/<key>.txt and checking it holds that same key. The file is in this repository
+# at the site root. The step refuses to submit if that fetch does not agree, because a submission
+# with a key the host cannot confirm is rejected and tells you nothing about why.
+
+name: indexnow
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: indexnow
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the push to be live, then tell IndexNow
+        run: |
+          python3 - <<'PY'
+          import json, sys, time, urllib.error, urllib.request
+          import xml.etree.ElementTree as ET
+          HOST = "centuria.sk"
+          KEY = "3f4c68d433150e265a6765bbd9dbe805"
+          loc = "https://%s/%s.txt" % (HOST, KEY)
+          # Pages publishes a moment after the push. Submitting a URL whose new bytes are not served
+          # yet is not harmful, but failing the step because the key file is not up yet would be
+          # noise, so the key check is given a minute to become true.
+          live = None
+          for attempt in range(12):
+              try:
+                  live = urllib.request.urlopen(loc, timeout=30).read().decode().strip()
+                  if live == KEY:
+                      break
+              except Exception as exc:                      # noqa: BLE001 - report the last one below
+                  live = "unreachable: %s" % exc
+              time.sleep(5)
+          if live != KEY:
+              print("::error::the key file at %s does not hold its own name: %r" % (loc, live))
+              sys.exit(1)
+          root = ET.parse("sitemap.xml").getroot()
+          ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+          urls = sorted({u.find("s:loc", ns).text for u in root.findall("s:url", ns)})
+          if not urls:
+              print("::error::sitemap.xml carries no urls")
+              sys.exit(1)
+          body = json.dumps({"host": HOST, "key": KEY, "keyLocation": loc,
+                             "urlList": urls}).encode()
+          req = urllib.request.Request("https://api.indexnow.org/indexnow", body,
+                                       {"Content-Type": "application/json; charset=utf-8"})
+          try:
+              code = urllib.request.urlopen(req, timeout=60).status
+          except urllib.error.HTTPError as exc:
+              print(len(urls), "urls ->", exc.code, exc.read()[:300])
+              sys.exit(1)
+          print(len(urls), "urls ->", code)
+          sys.exit(0 if code in (200, 202) else 1)
+          PY
